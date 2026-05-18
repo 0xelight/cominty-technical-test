@@ -118,32 +118,59 @@ A lightweight router LLM reads the query and decides which specialist sub-agents
 
 ## 2. What I'd Ship — and Why
 
-### The approach: Two-level retrieval with server-level pre-filtering, OAuth-gated, schema-cached
+### Key insight: the first filter is free
 
-**Stage 1 — Server selection** (coarse, ~10ms)
-- Index: one vector per MCP server. Each server embedding is built from: server name + description + curated list of 10–15 example queries + capabilities tags.
-- At query time: embed query (text-embedding-3-small), ANN search → top-7 servers.
-- Filter: discard servers where the user has no active OAuth token.
-- Result: 5–7 active servers with confirmed auth.
+The system already knows which connectors a user has set up. That's stored state, not a retrieval problem. So the search space isn't 200 servers — it's whatever the user has connected, typically 5–20. We eliminate everything else before any embedding happens.
 
-**Stage 2 — Tool selection** (fine, ~15ms)
-- Per selected server: fetch tool list from Redis cache (TTL 1h). On cache miss, call MCP `list_tools`, cache result.
-- Embed query against each server's tool descriptions → top-4 tools per server.
-- Result: 20–30 tool definitions injected into the agent context.
+That changes the problem: instead of "which of 200 servers is relevant?", the question becomes "within the user's connected connectors, which resource types does this query target?"
 
-**Why not F (meta-agent)?** Latency. Two LLM hops for every user message is visible. Semantic retrieval is fast enough and accurate enough for this problem.
+### The approach: trivial connector filter → resource-type cluster routing, auto-generated
 
-**Why not pure C (flat tool retrieval)?** At 4 000+ tools, a flat ANN index has recall issues at K=20. The two-level structure lets us be aggressive at stage 2 because stage 1 already constrains the search space.
+**Step 1 — Trivial filter** (~1ms, Redis lookup)  
+Fetch the user's connected connectors from session state. Drop everything else. No embedding, no retrieval.
 
-**Cascading miss mitigation:** Stage 1 is deliberately over-inclusive (top-7 servers, not top-3). If confidence at stage 1 is low (top score below threshold τ), expand to top-10. Also: maintain a small "always-include" list per user of their most-used servers (top-3 by 30-day usage), injected regardless of retrieval score.
+**Step 2 — Resource-type routing** (~20ms, ANN search)  
+Each MCP server exposes tools that operate on distinct resource types. Salesforce has Contacts, Opportunities, Companies, Tasks. Jira has Issues, Sprints, Projects. Google Drive has Files, Folders, Permissions.
+
+Rather than routing at the server level or the individual tool level, we route at the **resource-type cluster** level. Each cluster is: `{connector_id, resource_type, description, example_queries, tool_ids}`.
+
+At query time: embed query → ANN search over the resource-type clusters of the user's connected connectors → top-5 clusters → inject only those clusters' tools (~15–25 tools total).
+
+If the user has Salesforce + HubSpot connected and asks `"log a new deal"`, we get `Salesforce/Opportunity` and `HubSpot/Deal` — two clusters from two connectors, which is exactly right. No noise from Salesforce's 30 other tools.
+
+**Step 3 — Tool injection**  
+Tool schemas for the selected clusters are served from Redis cache (no TTL, invalidated on schema change). The agent sees a clean, minimal tool set.
+
+---
+
+### Auto-generating the cluster index (offline pipeline)
+
+The problem with resource-type routing at 200 servers is that you can't define clusters manually. The solution: generate them automatically when a new MCP server is onboarded.
+
+```
+for each MCP server:
+  schemas = mcp.list_tools()               # tool names + descriptions + params
+  clusters = LLM("""
+    Group these tools by the resource type they operate on.
+    For each cluster, output:
+      - resource_type: short name (e.g. "Opportunity", "Contact")
+      - description: 2 sentences describing what this cluster does
+      - example_queries: 8-10 realistic user requests that target this cluster
+      - tool_ids: list of tool names in this cluster
+    Output JSON array.
+  """, schemas)
+  embed(clusters.description + clusters.example_queries) → store in pgvector
+```
+
+This runs once at connector onboarding, and is re-triggered when the MCP server bumps its schema version. The LLM generation step costs ~$0.01 per connector and takes a few seconds — entirely acceptable offline.
+
+One caveat: generation quality depends on the richness of the tool descriptions in the MCP schema. Connectors with sparse descriptions ("creates a record") get weak clusters. Mitigation: validate generated clusters against a minimum quality rubric, flag connectors that fail for manual review.
 
 **Caching layers:**
-- Query embedding: Redis, TTL 5min (same query from same user hits cache).
-- Server tool lists: Redis, TTL 1h.
-- Tool schemas (full JSON): Redis, no TTL (invalidated on connector version bump).
-- OAuth token validity: Redis, TTL matches token expiry.
-
-**Auth handling:** OAuth tokens are stored in an encrypted session store keyed by `(user_id, connector_id)`. Stage 1 filters to servers with a valid token *before* stage 2 runs — we never inject a tool the user can't actually call.
+- User's connected connectors: Redis, TTL matches session.
+- Resource-type cluster embeddings: pgvector, invalidated on schema change.
+- Tool schemas (full JSON): Redis, no TTL.
+- Query embeddings: Redis, TTL 5min.
 
 ---
 
@@ -157,6 +184,16 @@ User: "Can you find the latest Q3 proposal in our Drive and attach it to the Sal
                          │  normalize text, strip PII, assign trace_id │
                          └──────────────────────┬──────────────────────┘
                                                 │
+                         ┌──────────────────────▼──────────────────────┐
+                         │   Step 1 — Trivial Filter (~1ms)             │
+                         │   Fetch user's connected connectors          │
+                         │   from session state (Redis lookup)          │
+                         │                                              │
+                         │   Connected: [google_drive, salesforce,      │
+                         │              slack, gmail, notion]           │
+                         │   → 5 connectors, not 200                   │
+                         └──────────────────────┬──────────────────────┘
+                                                │
                           ┌─────────────────────▼───────────────────────┐
                           │           Query Embedding (~30ms)            │
                           │  model: text-embedding-3-small               │
@@ -164,89 +201,92 @@ User: "Can you find the latest Q3 proposal in our Drive and attach it to the Sal
                           └─────────────────────┬───────────────────────┘
                                                 │ 1536-dim vector
                          ┌──────────────────────▼──────────────────────┐
-                         │    Stage 1 — Server ANN Search (~10ms)       │
-                         │  index: 200 server embeddings (pgvector)     │
-                         │  result: top-7 servers by cosine sim         │
+                         │  Step 2 — Resource-Type Cluster Search       │
+                         │  (~20ms, ANN over user's clusters only)      │
                          │                                              │
-                         │  #1  Google Drive        score: 0.91        │
-                         │  #2  Salesforce CRM       score: 0.88        │
-                         │  #3  OneDrive             score: 0.74        │
-                         │  #4  HubSpot              score: 0.61        │
-                         │  ...                                         │
+                         │  Clusters in scope (5 connectors × ~5        │
+                         │  resource types avg = ~25 clusters):         │
+                         │                                              │
+                         │  google_drive/File      score: 0.91  ✓      │
+                         │  salesforce/Opportunity  score: 0.88  ✓      │
+                         │  salesforce/File         score: 0.76  ✓      │
+                         │  notion/Page             score: 0.61         │
+                         │  slack/Message           score: 0.54         │
+                         │                                              │
+                         │  → top-3 clusters selected                   │
                          └─────────────────────┬───────────────────────┘
-                                               │
+                                               │ 3 clusters → tool_ids list
                          ┌─────────────────────▼───────────────────────┐
-                         │      OAuth Filter (~1ms, Redis lookup)        │
-                         │  user has tokens for: Drive ✓  Salesforce ✓  │
-                         │  OneDrive ✗ (no token) → dropped             │
-                         │  HubSpot ✗ (token expired) → dropped         │
-                         │  Result: [Drive, Salesforce]                  │
+                         │  Step 3 — Tool Schema Fetch (Redis cache)    │
+                         │                                              │
+                         │  google_drive/File  → 4 tools:               │
+                         │    drive.search_files                        │
+                         │    drive.get_file_metadata                   │
+                         │    drive.download_file                       │
+                         │    drive.list_recent_files                   │
+                         │                                              │
+                         │  salesforce/Opportunity → 4 tools:           │
+                         │    sf.get_opportunity                        │
+                         │    sf.list_opportunities                     │
+                         │    sf.update_opportunity                     │
+                         │    sf.attach_file_to_record                  │
+                         │                                              │
+                         │  salesforce/File → 2 tools:                  │
+                         │    sf.upload_file                            │
+                         │    sf.get_file                               │
                          └─────────────────────┬───────────────────────┘
-                                               │
-                         ┌─────────────────────▼───────────────────────┐
-                         │  Stage 2 — Tool Selection per server (~15ms)  │
-                         │                                               │
-                         │  Drive tools cache hit → 18 tools             │
-                         │  query × tools ANN → top 4:                   │
-                         │    drive.search_files                         │
-                         │    drive.get_file_metadata                    │
-                         │    drive.download_file                        │
-                         │    drive.list_recent_files                    │
-                         │                                               │
-                         │  Salesforce tools cache hit → 31 tools        │
-                         │  query × tools ANN → top 4:                   │
-                         │    sf.get_opportunity                         │
-                         │    sf.update_opportunity                      │
-                         │    sf.attach_file_to_record                   │
-                         │    sf.list_opportunities                      │
-                         └─────────────────────┬───────────────────────┘
-                                               │ 8 tool schemas, ~2 000 tokens
+                                               │ 10 tool schemas, ~2 500 tokens
                          ┌─────────────────────▼───────────────────────┐
                          │           Agent LLM Call                      │
-                         │  context: system + user query + 8 tools       │
-                         │  model: claude-sonnet-4-6                     │
+                         │  context: system + user query + 10 tools     │
                          └──┬──────────────────────────────────────┬────┘
                             │ tool_call:                           │ tool_call:
                             │ drive.search_files                   │ sf.attach_file_to_record
                             │ {query: "Q3 proposal"}               │ {opp_id: "006...", file_id: "..."}
-                         ┌──▼──────────┐                      ┌───▼───────────┐
-                         │ MCP: Drive  │                       │ MCP: Salesforce│
-                         │ OAuth token │                       │ OAuth token   │
-                         └──┬──────────┘                      └───┬───────────┘
+                         ┌──▼──────────┐                      ┌───▼────────────┐
+                         │ MCP: Drive  │                       │ MCP: Salesforce │
+                         │ OAuth token │                       │ OAuth token    │
+                         └──┬──────────┘                      └───┬────────────┘
                             │ [{id, name, url}]                   │ {success: true}
-                         └──────────────────────────────────────┘
                                                │
                                         Final response to user
 ```
 
-**Total added latency** (retrieval overhead, not LLM): ~55ms warm cache, ~300ms cold (MCP list_tools calls).
+**Total added latency** (retrieval overhead, not LLM): ~50ms warm cache. No cold MCP calls at query time — schema cache is populated offline at connector onboarding.
 
 ---
 
 ## Add-on 1 — Indexing Complex Excel Files
 
-### What breaks with default chunk-and-embed
+### Why chunk-and-embed doesn't work here
 
-The standard pipeline splits a document into fixed-size text chunks, embeds each, stores in a vector index. For Excel, this fails at every layer:
+Excel is not a document. It's a computational, relational artifact — values depend on formulas, formulas reference other sheets, and the meaning of a cell is inseparable from its spatial context (column header, row label). Pre-indexing cell values creates a static snapshot of something that changes, and embeddings of individual cells or row-chunks carry no useful semantic signal: `"1 240 000"` alone means nothing.
 
-1. **Positional semantics are destroyed.** In a P&L sheet, cell B4 means "Q1 Revenue" only because A4 = "Revenue" and B1 = "Q1 2024." A text extractor that reads row-by-row produces `"Q1 2024 Revenue 1 240 000"` as a single string — losing the two-dimensional table structure. A chunk containing row 10–20 has no idea what column B means.
+The other failure modes that people underestimate:
+- **Positional semantics**: cell B4 = "Q1 Revenue" only because A4 = "Revenue" and B1 = "Q1 2024." A row-level chunk loses the column context entirely.
+- **Cross-sheet dependencies**: `=VLOOKUP(A5, Assumptions!B:C, 2, FALSE)` — the answer to "what drives headcount" is spread across three sheets. No chunk captures it.
+- **Charts**: pure text extraction gets nothing. The bar chart comparing regions doesn't exist in the text layer.
+- **Adjacent tables**: a single sheet often contains multiple independent tables. Naive chunking merges them, corrupting the structure.
 
-2. **Cross-sheet references are broken.** `=VLOOKUP(A5, Assumptions!B:C, 2, FALSE)` means the value in this cell *is defined by another sheet*. Text extraction resolves the computed value but loses the semantic dependency. If the user asks "what drives the headcount in the model?", no chunk contains the answer — it's spread across three sheets.
+Trying to fix all this with progressively smarter parsing (cell-by-cell, formula tracing, multimodal charts) gets complex fast, and still produces a stale index the moment the file changes.
 
-3. **Charts are invisible.** A bar chart comparing regions contributes zero text. The extractor skips it. Multimodal pipelines that render-and-caption are needed, but default pipelines don't do this.
+### The right model: Excel as a live data source, not a document to embed
 
-4. **Merged cells and sparse layouts confuse splitters.** A header like "North America" merged across columns B–E produces repeated or missing tokens. Row-based chunking splits a single logical table across multiple chunks with different headers.
+The agent should interact with Excel the same way a human does — by opening it and exploring. Give it a small set of real-time tools:
 
-5. **Nested and adjacent tables.** A single sheet can contain a summary table at the top and a detail table ten rows below, separated by blank rows. Naive chunking merges them into one "document," losing the fact that they are independent structures.
+| Tool | What it does |
+|---|---|
+| `excel.list_sheets(file_id)` | Returns sheet names + row/col counts |
+| `excel.read_range(file_id, sheet, range)` | Returns a structured table for A1:D20 |
+| `excel.get_named_ranges(file_id)` | Returns named ranges — the explicit semantic anchors |
+| `excel.search_columns(file_id, sheet, query)` | Returns column headers matching a keyword |
+| `excel.get_formula(file_id, sheet, cell)` | Returns the raw formula, not the computed value |
 
-### A better approach
+The agent navigates the file dynamically: it lists sheets, finds the right range, reads it. No stale index, no loss of positional context, no chart problem (it can ask to read the underlying data range for a chart).
 
-- **Structure-aware parsing**: use `openpyxl` cell-by-cell. Detect header rows (bold / frozen pane / first non-empty row pattern). Reconstruct each table as a typed object: `{sheet, table_name, headers: [{col, name}], rows: [{row_idx, cells}]}`.
-- **Named ranges as semantic anchors**: Excel named ranges (`COGS_2024`, `HeadcountTable`) are explicit semantic labels. Index them as primary retrieval units.
-- **Sheet-level summaries**: before indexing rows, generate a one-paragraph LLM summary of each sheet ("This sheet is a 5-year DCF model. Inputs in column B, outputs in column D. Key driver: discount rate in cell C3."). Store as high-level chunk.
-- **Formula tracing**: for each formula cell, extract the dependency graph and store it as metadata (e.g., `cell B4 depends_on [Assumptions.C12, Assumptions.C13]`). This enables "what drives X" queries.
-- **Multimodal chart handling**: render each chart as PNG → pass to vision model → extract structured caption ("Bar chart: Q1–Q4 2024 revenue by region. North America leads at 42%.") → embed caption.
-- **Hierarchical index with breadcrumbs**: every chunk is prefixed with its path: `"[Workbook: FY2024_Model.xlsx > Sheet: P&L > Table: Revenue by Product > Row: 2024-Q3]"`. Retrieval returns the chunk + its structural context.
+For a corpus of thousands of files where you need to find *which file* is relevant, you index at file level only: file name + sheet names + named ranges + column headers. That's a lightweight, stable index. Once the right file is identified, the agent switches to live tool calls to explore it. Same model as SQL databases — you don't embed the rows, you give the agent `query()`.
+
+The one limitation: this requires the files to be accessible at query time (not just at ingest time). For a SaaS context with Drive/OneDrive connectors, that's a given.
 
 ---
 
